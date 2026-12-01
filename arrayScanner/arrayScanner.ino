@@ -53,6 +53,10 @@
 //   Input: send  c300  (distance in mm) with a flat object at that known distance to
 //   correct a constant distance offset.
 //          send  mb / ma / md  for mode both / angle only / distance only.
+//          send  set <name> <value>  to change a setting while running (the viewer
+//          does this from its sliders): passes 1-6, levels 2-6, group 1-30,
+//          maxburst 8-48 (periods), aim 20-70 (%), hitmin 2-40 (%), hitmax 50-95 (%),
+//          offset -1500..1500 (us). Settings are lost when the Arduino restarts.
 //   Distance only skips the angle scan, so it updates much faster (about 0.5 s).
 
 #include <avr/io.h>
@@ -83,12 +87,13 @@ const int SLOTS = 16;                            // time slots per 40 kHz period
 
 // burst lengths in periods, longest first (25 us per period). They are set from the
 // distance in computeTiming(): far objects allow long bursts.
-const int NUM_LEV = 4;
-uint8_t ladder[NUM_LEV] = {12, 8, 5, 3};
-const int MAX_PERIODS = 48;                      // 1.2 ms, the longest burst
+const int MAX_LEV = 6;
+uint8_t levels = 4;                              // number of burst lengths tried per angle (2..6)
+uint8_t ladder[MAX_LEV] = {12, 8, 5, 3, 2, 2};
+uint8_t maxPeriods = 48;                         // 1.2 ms, the longest burst (8..48)
 const int MIN_PERIODS = 8;                       // shorter than this the scan is not worth it
-const int PASSES = 2;                            // whole scans added up (more = surer, slower)
-const int MIN_GROUP_SCORE = 3;                   // best 3 neighbouring steps must add up to this
+uint8_t passes = 2;                              // whole scans added up (more = surer, slower)
+uint8_t minGroup = 3;                            // best 3 neighbouring steps must add up to this
 
 // ---- scan ----
 const int width = 16;                            // steering steps
@@ -99,11 +104,11 @@ const float speedMs = 343.0f;                    // speed of sound, m/s (about 3
 const unsigned int MAX_ECHO_US = 12000;          // longest echo accepted (about 2 m)
 const int DIST_TRIALS = 5;                       // plain HC-SR04 shots for the distance
 const int CONTROL_TRIALS = 3;                    // silent shots with the angle-scan timing
-const float HIT_FRAC = 0.40f;                    // aim: array echo arrives at 40 % of the module's echo time
-const float HIT_MIN_FRAC = 0.10f;                // a hit ends Echo between 10 % ...
-const float HIT_MAX_FRAC = 0.80f;                // ... and 80 % of the module's own echo time
+float hitFrac = 0.40f;                           // aim: array echo arrives at 40 % of the module's echo time
+float hitMin = 0.10f;                            // a hit ends Echo between 10 % ...
+float hitMax = 0.80f;                            // ... and 80 % of the module's own echo time
 const unsigned int DIRECT_MIN_US = 100;          // Echo ending sooner than this = direct sound
-const float ARRAY_OFFSET_US = 0.0f;              // fine tuning of the aim, normally 0
+float offsetUs = 0.0f;                           // fine tuning of the aim in us, normally 0
 const int MIN_ANGLE_RANGE_MM = 250;              // closer than this the angle scan cannot work
 const unsigned long CYCLE_MS = 60;               // minimum time between HC-SR04 triggers
 
@@ -112,7 +117,7 @@ uint8_t  patD[SLOTS], patB[SLOTS];
 uint8_t  maskD = 0, maskB = 0;
 uint8_t  bitD[8], bitB[8];
 
-uint8_t  score[MAX_WIDTH];                       // per steering angle 0..NUM_LEV*PASSES
+uint8_t  score[MAX_WIDTH];                       // per steering angle 0..levels*passes
 float    w0 = 0;                                 // module's own echo time (us)
 float    rise0 = 0;                              // trigger end -> Echo rises (us)
 float    rawMm = 0, distMm = 0;
@@ -196,11 +201,13 @@ float usToMm(float t)
   return t * speedMs * 0.0005f;                  // m/s * 1e-6 s/us * 1000 mm/m / 2
 }
 
+void handleSerial();                             // defined further down
+
 void finishCycle(unsigned long tTrig)
 {
   unsigned long t = millis();
-  while ((PIND & ECHO_BIT) && millis() - t < 150) {}   // Echo times out after ~38 ms
-  while (millis() - tTrig < CYCLE_MS) {}
+  while ((PIND & ECHO_BIT) && millis() - t < 150) { handleSerial(); }   // Echo times out after ~38 ms
+  while (millis() - tTrig < CYCLE_MS) { handleSerial(); }              // also reads the viewer's settings
 }
 
 // One normal HC-SR04 measurement (array silent).
@@ -285,23 +292,24 @@ bool measureDistance()
 }
 
 // ---------------------------------------------------------------- angle
-// Aim the array so its echo reaches the module at about HIT_FRAC of the module's echo time.
+// Aim the array so its echo reaches the module at about hitFrac of the module's echo time.
 // deltaUs = array burst start -> end of the trigger pulse.
 bool computeTiming()
 {
-  float d = (1.0f - HIT_FRAC) * w0 + ARRAY_OFFSET_US - rise0;    // burst start -> trigger end
+  float d = (1.0f - hitFrac) * w0 + offsetUs - rise0;    // burst start -> trigger end
   float armed = d + rise0;                                       // burst start -> module listens
   float maxBurst = armed - 550.0f;                               // direct sound (travel + ring-down) must be over
   if (maxBurst > d - 60.0f) maxBurst = d - 60.0f;                // the trigger comes after the burst
-  if (maxBurst > MAX_PERIODS * 25.0f) maxBurst = MAX_PERIODS * 25.0f;
+  if (maxBurst > maxPeriods * 25.0f) maxBurst = maxPeriods * 25.0f;
   int maxP = (int)(maxBurst / 25.0f);
   if (maxP < MIN_PERIODS || distMm < MIN_ANGLE_RANGE_MM) return false;
 
-  ladder[0] = maxP;                                              // longest first, then 2/3, 1/3, 1/6
-  ladder[1] = (maxP * 2) / 3;
-  ladder[2] = maxP / 3;
-  ladder[3] = maxP / 6;
-  for (int l = 1; l < NUM_LEV; l++) if (ladder[l] < 2) ladder[l] = 2;
+  for (int l = 0; l < levels; l++)                               // longest first, each level 35 % shorter
+  {
+    float v = maxP;
+    for (int k = 0; k < l; k++) v *= 0.65f;
+    ladder[l] = v < 2 ? 2 : (uint8_t)v;
+  }
 
   deltaUs = (unsigned int)d;
   windowTicks = (unsigned int)(2.0f * (1.25f * w0 + 300.0f));
@@ -340,7 +348,7 @@ int8_t angleShot(uint8_t periods, bool transmit)
   if (!fell) return S_MISS;
   float us = dt * 0.5f;
   if (us < DIRECT_MIN_US) return S_DIRECT;
-  if (us >= HIT_MIN_FRAC * w0 && us <= HIT_MAX_FRAC * w0) return S_HIT;
+  if (us >= hitMin * w0 && us <= hitMax * w0) return S_HIT;
   return S_MISS;                                 // ended at the module's own echo time
 }
 
@@ -360,19 +368,19 @@ bool controlOk()
   return true;
 }
 
-// Step 2: scan all steering angles PASSES times and add up the scores.
+// Step 2: scan all steering angles 'passes' times and add up the scores.
 // Returns false if the module stopped responding.
 bool scanAngles(int &directCount)
 {
   directCount = 0;
   for (int j = 0; j < width; j++) score[j] = 0;
-  for (int pass = 0; pass < PASSES; pass++)
+  for (int pass = 0; pass < passes; pass++)
   {
     for (int j = 0; j < width; j++)
     {
       buildPattern(j);
       uint8_t sc = 0;
-      for (int l = 0; l < NUM_LEV; l++)
+      for (int l = 0; l < levels; l++)
       {
         int8_t r = angleShot(ladder[l], true);
 #if DEBUG
@@ -409,7 +417,7 @@ bool estimateAngle(float &angleDeg, float &spreadDeg)
     if (c < width - 1) sum += score[c + 1];
     if (sum > bestSum) { bestSum = sum; bestC = c; }
   }
-  if (bestSum < MIN_GROUP_SCORE) return false;   // a few weak hits are not an object
+  if (bestSum < minGroup) return false;   // a few weak hits are not an object
   float num = 0, den = 0;
   for (int c = bestC - 3; c <= bestC + 3; c++)
   {
@@ -452,17 +460,48 @@ void sendScan(bool haveAngle, float angleDeg, float spreadDeg)
   Serial.println();
 }
 
+float clampf(float v, float lo, float hi)
+{
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// "set <name> <value>": change a setting while running (the viewer sends these).
+void applySetting(char *key, float v)
+{
+  if      (!strcmp(key, "passes"))   passes     = (uint8_t)clampf(v, 1, 6);
+  else if (!strcmp(key, "levels"))   levels     = (uint8_t)clampf(v, 2, MAX_LEV);
+  else if (!strcmp(key, "group"))    minGroup   = (uint8_t)clampf(v, 1, 30);
+  else if (!strcmp(key, "maxburst")) maxPeriods = (uint8_t)clampf(v, MIN_PERIODS, 48);
+  else if (!strcmp(key, "aim"))      hitFrac    = clampf(v, 20, 70) / 100.0f;      // percent
+  else if (!strcmp(key, "hitmin"))   hitMin     = clampf(v, 2, 40) / 100.0f;       // percent
+  else if (!strcmp(key, "hitmax"))   hitMax     = clampf(v, 50, 95) / 100.0f;      // percent
+  else if (!strcmp(key, "offset"))   offsetUs   = clampf(v, -1500, 1500);          // us
+  else return;
+#if DEBUG
+  Serial.print(F("# set "));
+  Serial.print(key);
+  Serial.print(' ');
+  Serial.println(v, 0);
+#endif
+}
+
 void handleSerial()
 {
-  static char buf[16];
+  static char buf[28];
   static uint8_t n = 0;
   while (Serial.available() > 0)
   {
     char ch = Serial.read();
-    if (ch == '\n')
+    if (ch == '\n' || ch == '\r')
     {
       buf[n] = 0;
-      if (buf[0] == 'c' || buf[0] == 'C')
+      if (!strncmp(buf, "set ", 4))                      // set passes 3
+      {
+        char *key = buf + 4;
+        char *sp = strchr(key, ' ');
+        if (sp) { *sp = 0; applySetting(key, atof(sp + 1)); }
+      }
+      else if (buf[0] == 'c' || buf[0] == 'C')
       {
         float mm = atof(buf + 1);
         if (mm >= 100 && mm <= 2000) calTargetMm = mm;
@@ -532,7 +571,7 @@ void loop()
 
 #if DEBUG
   Serial.print(F("# burst lengths (periods):"));
-  for (int l = 0; l < NUM_LEV; l++)
+  for (int l = 0; l < levels; l++)
   {
     Serial.print(' ');
     Serial.print((int)ladder[l]);

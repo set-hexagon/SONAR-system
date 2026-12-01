@@ -407,7 +407,7 @@
 				sector(r - 2, r + 2, -lim, lim);
 			}
 			const why = est ? "angle unsure (hits " + est.bestSum + ", needs " + settings.group + ", try Best guess)"
-			                : "no hits at any angle (echo too weak?)";
+			                : "no hits at any angle";
 			setReadout(mode === "both" ? "Distance " + scan.dist + " mm, " + why
 			                           : "Angle: " + why);
 			return;

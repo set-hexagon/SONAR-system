@@ -9,6 +9,9 @@ Wiring
   Put the HC-SR04 right beside the array (5-10 cm), both facing forward at the
   same height. A strip of foam between them helps.
 
+  <img width="1280" height="960" alt="sonar-system-wiring" src="https://github.com/user-attachments/assets/69250974-1ab7-48fb-b191-e273fafe62ec" />
+
+
 HOW IT WORKS
   1. DISTANCE. The HC-SR04 is used the normal way: Trig pulse, then Echo is high
      for the round-trip time t of its own echo. Distance d = v * t / 2
@@ -58,3 +61,8 @@ SERIAL (115200 baud). Output lines:
          maxburst 8-48 (periods), aim 20-70 (%), hitmin 2-40 (%), hitmax 50-95 (%),
          offset -1500..1500 (us). Settings are lost when the Arduino restarts.
   Distance only skips the angle scan, so it updates much faster (about 0.5 s).
+
+
+WEBSITE LOOK:
+<img width="1166" height="744" alt="image" src="https://github.com/user-attachments/assets/29fe24bb-b540-4d07-8305-d1557957aca9" />
+
